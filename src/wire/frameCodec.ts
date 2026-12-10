@@ -1,8 +1,12 @@
-import { compressLzRle, decompressLzRle } from '../protocol/bitstream';
+import {
+  compressLzRle, compressLzRleShared, decompressLzRle, decompressLzRleShared,
+  peekSharedDictStreamHeader, SharedDictStreamHeader, trimSharedDictWindow,
+} from '../protocol/bitstream';
 import { canonicalLogicalDigest, crc16Ccitt, crc32c, sha256Hex } from '../protocol/checksum';
 import {
-  CODE_TO_OPERATION, ContainerHeader, DecodeBudget, decodeStrictUtf8, DEFAULT_DECODE_BUDGET,
-  FRAME_FLAG_COMPRESSED, FRAME_FLAG_HAS_EXT, FRAME_KNOWN_BITS_MASK, FRAME_OP_MASK,
+  CODE_TO_OPERATION, ContainerHeader, CONTAINER_FLAG_SHARED_DICT_WINDOW, CONTAINER_KNOWN_FLAGS_MASK,
+  DecodeBudget, decodeStrictUtf8, DEFAULT_DECODE_BUDGET,
+  FRAME_FLAG_COMPRESSED, FRAME_FLAG_HAS_EXT, FRAME_FLAG_SHARED_DICT, FRAME_KNOWN_BITS_MASK, FRAME_OP_MASK,
   OPERATION_TO_CODE, resolveDecodeBudget, ScalarTlvEntry, STBF_HEADER_BYTES, STBF_MAGIC_BYTES,
   STBF_MAGIC_U32, StubRecord, SupportedWireVersion, SVAR_HEADER_BYTES, SVAR_MAGIC_BYTES,
   SVAR_MAGIC_U32, TLV_WIRE_BYTES, TLV_WIRE_UINT32, TLV_WIRE_UTF8, V1_BITMAP_DISCOUNT_CENTS,
@@ -14,6 +18,14 @@ export interface FrameEncodeOptions {
   readonly frameVersion?: SupportedWireVersion;
   readonly compress?: boolean;
   readonly budget?: Partial<DecodeBudget>;
+  readonly sharedDict?: SharedDictEncodeHint;
+}
+
+export interface SharedDictEncodeHint {
+  readonly generation: number;
+  readonly chainStart: boolean;
+  readonly explicitReset: boolean;
+  readonly window: Uint8Array;
 }
 
 export interface ArchiveEncodeOptions extends FrameEncodeOptions {
@@ -21,6 +33,7 @@ export interface ArchiveEncodeOptions extends FrameEncodeOptions {
   readonly flags?: number;
   readonly venueEpoch?: number;
   readonly createdAtSec?: number;
+  readonly sharedWindow?: boolean;
 }
 
 export function encodeContainerHeader(options?: {
@@ -55,7 +68,7 @@ export function decodeContainerHeader(source: Uint8Array, byteOffset = 0): Conta
   const flags = view.readUInt8(5);
   const venueEpoch = view.readUInt16BE(6);
   const createdAtSec = view.readUInt32BE(8);
-  if (view.readUInt16BE(12) !== 0 || (flags & 0xf0) !== 0) {
+  if (view.readUInt16BE(12) !== 0 || (flags & ~CONTAINER_KNOWN_FLAGS_MASK) !== 0) {
     throw new WireCodecError('CONTAINER_HEADER_CRC_MISMATCH', '容器头保留字段包含未知标志位', byteOffset);
   }
   const expectedCrc = crc16Ccitt(view, 0, 14);
@@ -221,8 +234,15 @@ export function decodeFrameHeaderAt(source: Uint8Array, byteOffset: number, budg
   }
   const compressed = (opAndFlags & FRAME_FLAG_COMPRESSED) !== 0;
   const hasExtensions = (opAndFlags & FRAME_FLAG_HAS_EXT) !== 0;
+  const sharedDict = (opAndFlags & FRAME_FLAG_SHARED_DICT) !== 0;
   if (rawVersion === 1 && hasExtensions) {
     throw new WireCodecError('FRAME_INVALID_FLAGS', 'STBF v1 帧禁止置位扩展 TLV 标志', byteOffset);
+  }
+  if (rawVersion === 1 && sharedDict) {
+    throw new WireCodecError('FRAME_INVALID_FLAGS', 'STBF v1 帧禁止置位跨帧共享字典标志', byteOffset);
+  }
+  if (sharedDict && !compressed) {
+    throw new WireCodecError('FRAME_INVALID_FLAGS', '跨帧共享字典帧必须同时置位压缩标志', byteOffset);
   }
 
   const header: WireFrameHeader = {
@@ -230,6 +250,7 @@ export function decodeFrameHeaderAt(source: Uint8Array, byteOffset: number, budg
     operation,
     compressed,
     hasExtensions,
+    sharedDict,
     recordSeq: view.readUInt32BE(6),
     compressedLength: view.readUInt32BE(10),
     uncompressedLength: view.readUInt32BE(14),
@@ -367,22 +388,54 @@ function decodeInnerRecordPayload(payload: Uint8Array, header: WireFrameHeader, 
   return record;
 }
 
+function assertFrameBodyBudgets(plainLength: number, bodyLength: number, budget: DecodeBudget): void {
+  if (bodyLength > budget.maxFrameCompressedBytes) {
+    throw new WireCodecError('BUDGET_COMPRESSED_SIZE_EXCEEDED', `帧体长度 ${bodyLength} 超出压缩帧上限`);
+  }
+  const maxAllowedByRatio = Math.max(budget.expansionGraceBytes, Math.max(1, bodyLength) * budget.maxExpansionRatio);
+  if (plainLength > maxAllowedByRatio) {
+    throw new WireCodecError('BUDGET_EXPANSION_RATIO_EXCEEDED', '帧体膨胀比超出解码预算门禁，拒绝编码');
+  }
+}
+
 export function encodeRecordFrame(record: StubRecord, options?: FrameEncodeOptions): Buffer {
   const budget = resolveDecodeBudget(options?.budget);
   const frameVersion: SupportedWireVersion = options?.frameVersion ?? 2;
-  const shouldCompress = options?.compress ?? frameVersion === 2;
+  const sharedHint = options?.sharedDict;
+  if (sharedHint) {
+    if (frameVersion !== 2) {
+      throw new WireCodecError('FRAME_INVALID_FLAGS', '跨帧共享字典模式仅支持 STBF v2 帧');
+    }
+    if (options?.compress === false) {
+      throw new WireCodecError('FRAME_INVALID_FLAGS', '跨帧共享字典帧必须启用压缩编码');
+    }
+  }
+  const shouldCompress = sharedHint ? true : (options?.compress ?? frameVersion === 2);
   const { payload: plainPayload, hasExtensions } = encodeInnerRecordPayload(record, frameVersion, budget);
   if (plainPayload.byteLength > budget.maxFrameUncompressedBytes) {
     throw new WireCodecError('BUDGET_UNCOMPRESSED_SIZE_EXCEEDED', `记录长度 ${plainPayload.byteLength} 超出单帧上限`);
   }
-  const bodyBytes = shouldCompress ? compressLzRle(plainPayload, budget) : plainPayload;
-  if (bodyBytes.byteLength > budget.maxFrameCompressedBytes) {
-    throw new WireCodecError('BUDGET_COMPRESSED_SIZE_EXCEEDED', `帧体长度 ${bodyBytes.byteLength} 超出压缩帧上限`);
+
+  let bodyBytes: Buffer;
+  if (sharedHint) {
+    const windowPrefix = trimSharedDictWindow(sharedHint.window, budget);
+    const dictHeader: SharedDictStreamHeader = {
+      chainStart: sharedHint.chainStart,
+      explicitReset: sharedHint.explicitReset,
+      dictGeneration: sharedHint.generation,
+      dictKey: crc32c(Buffer.from(record.boothId, 'utf8')) >>> 0,
+      dictAnchor: crc32c(windowPrefix) >>> 0,
+    };
+    bodyBytes = compressLzRleShared(plainPayload, windowPrefix, dictHeader, budget).stream;
+  } else {
+    bodyBytes = shouldCompress ? compressLzRle(plainPayload, budget) : plainPayload;
   }
+  assertFrameBodyBudgets(plainPayload.byteLength, bodyBytes.byteLength, budget);
 
   let opAndFlags = OPERATION_TO_CODE[record.operation] & FRAME_OP_MASK;
   if (shouldCompress) opAndFlags |= FRAME_FLAG_COMPRESSED;
   if (hasExtensions) opAndFlags |= FRAME_FLAG_HAS_EXT;
+  if (sharedHint) opAndFlags |= FRAME_FLAG_SHARED_DICT;
 
   const header = Buffer.alloc(STBF_HEADER_BYTES);
   STBF_MAGIC_BYTES.copy(header, 0);
@@ -396,7 +449,135 @@ export function encodeRecordFrame(record: StubRecord, options?: FrameEncodeOptio
   return Buffer.concat([header, bodyBytes]);
 }
 
-export function decodeRecordFrameAt(source: Uint8Array, byteOffset: number, frameIndex = 0, budgetOverrides?: Partial<DecodeBudget>): WireFrameEnvelope {
+export interface SharedDecodeTransaction {
+  readonly plainPayload: Buffer;
+  readonly dictHeader: SharedDictStreamHeader;
+  readonly commit: (record: StubRecord) => void;
+}
+
+interface MutableDictChain {
+  dictKey: number;
+  boothId: string;
+  generation: number;
+  window: Buffer;
+  anchorCrc: number;
+  lastRecordSeq: number;
+  polluted: boolean;
+}
+
+export class SharedDictionaryContext {
+  private readonly budget: DecodeBudget;
+  private active: MutableDictChain | null = null;
+  private peakWindowBytes = 0;
+
+  public constructor(budgetOverrides?: Partial<DecodeBudget>) {
+    this.budget = resolveDecodeBudget(budgetOverrides);
+  }
+
+  public get peakWindowResidentBytes(): number {
+    return this.peakWindowBytes;
+  }
+
+  public get activeChainSnapshot(): { readonly boothId: string; readonly generation: number; readonly lastRecordSeq: number; readonly polluted: boolean } | null {
+    if (!this.active) return null;
+    const { boothId, generation, lastRecordSeq, polluted } = this.active;
+    return { boothId, generation, lastRecordSeq, polluted };
+  }
+
+  public clone(): SharedDictionaryContext {
+    const copy = new SharedDictionaryContext(this.budget);
+    copy.active = this.active ? { ...this.active, window: Buffer.from(this.active.window) } : null;
+    copy.peakWindowBytes = this.peakWindowBytes;
+    return copy;
+  }
+
+  public noteSkippedSpan(): void {
+    if (this.active) this.active.polluted = true;
+  }
+
+  public noteCheckpointSeal(boothId: string): void {
+    if (!this.active) return;
+    const key = crc32c(Buffer.from(boothId, 'utf8')) >>> 0;
+    if (this.active.dictKey === key) this.active = null;
+  }
+
+  public beginSharedDecode(frameHeader: WireFrameHeader, body: Uint8Array, bodyStart: number): SharedDecodeTransaction {
+    const dictHeader = peekSharedDictStreamHeader(body, bodyStart, this.budget);
+    const isChainStart = dictHeader.chainStart || dictHeader.explicitReset;
+    let initialWindow: Buffer;
+    let targetChain: MutableDictChain | null = null;
+
+    if (isChainStart) {
+      if (dictHeader.dictAnchor !== 0) {
+        throw new WireCodecError('DICT_HEADER_MALFORMED', '链起始/显式重置帧不得携带非空前驱字典锚点', bodyStart);
+      }
+      initialWindow = Buffer.alloc(0);
+    } else {
+      const chain = this.active;
+      if (!chain) {
+        throw new WireCodecError('DICT_PREDECESSOR_POLLUTED', '帧声明跨帧共享回引，但当前不存在已确认的前驱字典链', bodyStart);
+      }
+      if (chain.polluted) {
+        throw new WireCodecError('DICT_PREDECESSOR_POLLUTED', '前驱字典链因中途坏帧跳读已被隔离，拒绝继续沿残缺历史窗口回引', bodyStart);
+      }
+      if (chain.dictKey !== dictHeader.dictKey) {
+        throw new WireCodecError('DICT_PREDECESSOR_POLLUTED', '帧声明的字典链服务台键与活跃链不符（不同服务台记录混插）', bodyStart);
+      }
+      if (chain.generation !== dictHeader.dictGeneration) {
+        throw new WireCodecError('DICT_PREDECESSOR_POLLUTED', `帧声明字典代次 ${dictHeader.dictGeneration} 与活跃链代次 ${chain.generation} 不一致`, bodyStart);
+      }
+      if (chain.anchorCrc !== dictHeader.dictAnchor) {
+        throw new WireCodecError('DICT_PREDECESSOR_POLLUTED', '前驱字典锚点校验失败，历史窗口内容可能残缺或错位', bodyStart);
+      }
+      if (frameHeader.recordSeq !== chain.lastRecordSeq + 1) {
+        throw new WireCodecError('DICT_PREDECESSOR_POLLUTED', `同服务台序号缺口：期望 ${chain.lastRecordSeq + 1}，实际 ${frameHeader.recordSeq}`, bodyStart);
+      }
+      initialWindow = chain.window;
+      targetChain = chain;
+    }
+
+    let decoded;
+    try {
+      decoded = decompressLzRleShared(body, initialWindow, this.budget, bodyStart);
+    } catch (err) {
+      if (targetChain) targetChain.polluted = true;
+      throw err;
+    }
+    if (decoded.peakWindowResidentBytes > this.peakWindowBytes) {
+      this.peakWindowBytes = decoded.peakWindowResidentBytes;
+    }
+
+    return {
+      plainPayload: decoded.output,
+      dictHeader,
+      commit: (record: StubRecord): void => {
+        const boothKey = crc32c(Buffer.from(record.boothId, 'utf8')) >>> 0;
+        if (boothKey !== dictHeader.dictKey) {
+          if (targetChain) targetChain.polluted = true;
+          throw new WireCodecError('DICT_PREDECESSOR_POLLUTED', '还原记录的服务台标识与字典链键不符，疑似伪造前驱字典锚点', bodyStart);
+        }
+        const nextAnchor = crc32c(decoded.finalWindow) >>> 0;
+        if (targetChain) {
+          targetChain.window = decoded.finalWindow;
+          targetChain.anchorCrc = nextAnchor;
+          targetChain.lastRecordSeq = frameHeader.recordSeq;
+        } else {
+          this.active = {
+            dictKey: dictHeader.dictKey,
+            boothId: record.boothId,
+            generation: dictHeader.dictGeneration,
+            window: decoded.finalWindow,
+            anchorCrc: nextAnchor,
+            lastRecordSeq: frameHeader.recordSeq,
+            polluted: false,
+          };
+        }
+      },
+    };
+  }
+}
+
+export function decodeRecordFrameAt(source: Uint8Array, byteOffset: number, frameIndex = 0, budgetOverrides?: Partial<DecodeBudget>, dictContext?: SharedDictionaryContext): WireFrameEnvelope {
   const budget = resolveDecodeBudget(budgetOverrides);
   const header = decodeFrameHeaderAt(source, byteOffset, budget);
   const bodyStart = byteOffset + STBF_HEADER_BYTES;
@@ -408,17 +589,35 @@ export function decodeRecordFrameAt(source: Uint8Array, byteOffset: number, fram
   if (crc32c(bodySlice) !== header.payloadCrc32c) {
     throw new WireCodecError('FRAME_PAYLOAD_CRC_MISMATCH', '载荷 CRC32C 校验失败', bodyStart);
   }
-  const plainPayload = header.compressed ? decompressLzRle(bodySlice, budget, bodyStart) : bodySlice;
+
+  let plainPayload: Uint8Array;
+  let dictGeneration: number | null = null;
+  let commitShared: ((record: StubRecord) => void) | null = null;
+  if (header.sharedDict) {
+    const ctx = dictContext ?? new SharedDictionaryContext(budget);
+    const transaction = ctx.beginSharedDecode(header, bodySlice, bodyStart);
+    plainPayload = transaction.plainPayload;
+    dictGeneration = transaction.dictHeader.dictGeneration;
+    commitShared = transaction.commit;
+  } else {
+    plainPayload = header.compressed ? decompressLzRle(bodySlice, budget, bodyStart) : bodySlice;
+  }
   if (plainPayload.byteLength !== header.uncompressedLength) {
     throw new WireCodecError('BITSTREAM_LENGTH_MISMATCH', `解压长度 ${plainPayload.byteLength} 与声明 ${header.uncompressedLength} 不符`, bodyStart);
   }
   const record = decodeInnerRecordPayload(plainPayload, header, bodyStart, budget);
+  if (commitShared) commitShared(record);
+  if (dictContext && record.operation === 'CHECKPOINT_SEAL') {
+    dictContext.noteCheckpointSeal(record.boothId);
+  }
   return {
     frameIndex,
     startOffset: byteOffset,
     endOffset: frameEnd,
     frameVersion: header.frameVersion,
     wasCompressed: header.compressed,
+    sharedDict: header.sharedDict,
+    dictGeneration,
     headerCrc16: header.headerCrc16,
     payloadCrc32c: header.payloadCrc32c,
     rawSha256: sha256Hex(source, byteOffset, frameEnd),
@@ -427,20 +626,172 @@ export function decodeRecordFrameAt(source: Uint8Array, byteOffset: number, fram
   };
 }
 
+export interface SharedChainSnapshot {
+  readonly boothId: string;
+  readonly generation: number;
+  readonly window: Buffer;
+  readonly anchorCrc: number;
+  readonly lastRecordSeq: number;
+}
+
+export class SharedWindowChainEncoder {
+  private readonly budget: DecodeBudget;
+  private window: Buffer = Buffer.alloc(0);
+  private chainOpen = false;
+  private activeBoothId: string | null = null;
+  private activeBoothKey = 0;
+  private lastSeq = 0;
+  private readonly generations = new Map<string, number>();
+  private peakWindowBytes = 0;
+
+  public constructor(budgetOverrides?: Partial<DecodeBudget>) {
+    this.budget = resolveDecodeBudget(budgetOverrides);
+  }
+
+  public get peakWindowResidentBytes(): number {
+    return this.peakWindowBytes;
+  }
+
+  public snapshotChainState(): SharedChainSnapshot | null {
+    if (!this.chainOpen || this.activeBoothId === null) return null;
+    return {
+      boothId: this.activeBoothId,
+      generation: this.generations.get(this.activeBoothId) ?? 1,
+      window: Buffer.from(this.window),
+      anchorCrc: crc32c(this.window) >>> 0,
+      lastRecordSeq: this.lastSeq,
+    };
+  }
+
+  public encodeRecord(record: StubRecord): Buffer {
+    const budget = this.budget;
+    const { payload, hasExtensions } = encodeInnerRecordPayload(record, 2, budget);
+    if (payload.byteLength > budget.maxFrameUncompressedBytes) {
+      throw new WireCodecError('BUDGET_UNCOMPRESSED_SIZE_EXCEEDED', `记录长度 ${payload.byteLength} 超出单帧上限`);
+    }
+    const boothKey = crc32c(Buffer.from(record.boothId, 'utf8')) >>> 0;
+    const generation = this.generations.get(record.boothId) ?? 1;
+    const isSeal = record.operation === 'CHECKPOINT_SEAL';
+    const canContinue = !isSeal
+      && this.chainOpen
+      && this.activeBoothKey === boothKey
+      && this.activeBoothId === record.boothId
+      && record.recordSeq === this.lastSeq + 1;
+    const chainStart = !canContinue;
+
+    let encoded = this.encodeSharedFrame(record, payload, hasExtensions, {
+      generation,
+      chainStart,
+      explicitReset: isSeal,
+      window: chainStart ? Buffer.alloc(0) : this.window,
+    }, boothKey);
+    if (!chainStart && this.exceedsExpansionGate(payload.byteLength, encoded.bodyBytes.byteLength)) {
+      encoded = this.encodeSharedFrame(record, payload, hasExtensions, {
+        generation,
+        chainStart: true,
+        explicitReset: isSeal,
+        window: Buffer.alloc(0),
+      }, boothKey);
+    }
+    if (this.exceedsExpansionGate(payload.byteLength, encoded.bodyBytes.byteLength)) {
+      throw new WireCodecError('BUDGET_EXPANSION_RATIO_EXCEEDED', '共享字典帧膨胀比超出解码预算门禁，拒绝编码');
+    }
+
+    this.window = encoded.finalWindow;
+    if (encoded.finalWindow.byteLength > this.peakWindowBytes) {
+      this.peakWindowBytes = encoded.finalWindow.byteLength;
+    }
+    this.chainOpen = true;
+    this.activeBoothId = record.boothId;
+    this.activeBoothKey = boothKey;
+    this.lastSeq = record.recordSeq;
+
+    if (isSeal) {
+      this.generations.set(record.boothId, generation + 1);
+      this.chainOpen = false;
+      this.window = Buffer.alloc(0);
+    }
+    return encoded.frame;
+  }
+
+  private exceedsExpansionGate(plainLength: number, bodyLength: number): boolean {
+    const maxAllowed = Math.max(this.budget.expansionGraceBytes, Math.max(1, bodyLength) * this.budget.maxExpansionRatio);
+    return plainLength > maxAllowed;
+  }
+
+  private encodeSharedFrame(
+    record: StubRecord,
+    payload: Buffer,
+    hasExtensions: boolean,
+    hint: { readonly generation: number; readonly chainStart: boolean; readonly explicitReset: boolean; readonly window: Uint8Array },
+    boothKey: number,
+  ): { readonly frame: Buffer; readonly bodyBytes: Buffer; readonly finalWindow: Buffer } {
+    const windowPrefix = trimSharedDictWindow(hint.window, this.budget);
+    const compressed = compressLzRleShared(payload, windowPrefix, {
+      chainStart: hint.chainStart,
+      explicitReset: hint.explicitReset,
+      dictGeneration: hint.generation,
+      dictKey: boothKey,
+      dictAnchor: crc32c(windowPrefix) >>> 0,
+    }, this.budget);
+    const body = compressed.stream;
+    if (body.byteLength > this.budget.maxFrameCompressedBytes) {
+      throw new WireCodecError('BUDGET_COMPRESSED_SIZE_EXCEEDED', `帧体长度 ${body.byteLength} 超出压缩帧上限`);
+    }
+
+    let opAndFlags = OPERATION_TO_CODE[record.operation] & FRAME_OP_MASK;
+    opAndFlags |= FRAME_FLAG_COMPRESSED | FRAME_FLAG_SHARED_DICT;
+    if (hasExtensions) opAndFlags |= FRAME_FLAG_HAS_EXT;
+
+    const header = Buffer.alloc(STBF_HEADER_BYTES);
+    STBF_MAGIC_BYTES.copy(header, 0);
+    header.writeUInt8(2, 4);
+    header.writeUInt8(opAndFlags, 5);
+    header.writeUInt32BE(record.recordSeq >>> 0, 6);
+    header.writeUInt32BE(body.byteLength >>> 0, 10);
+    header.writeUInt32BE(payload.byteLength >>> 0, 14);
+    header.writeUInt32BE(crc32c(body) >>> 0, 18);
+    header.writeUInt16BE(crc16Ccitt(header, 0, 22), 22);
+    return { frame: Buffer.concat([header, body]), bodyBytes: body, finalWindow: compressed.finalWindow };
+  }
+}
+
 export function encodeArchive(records: readonly StubRecord[], options?: ArchiveEncodeOptions): Buffer {
   const budget = resolveDecodeBudget(options?.budget);
   if (records.length > budget.maxFramesPerArchive) {
     throw new WireCodecError('FRAME_COUNT_EXCEEDED', `归档帧数量 ${records.length} 超出上限`);
   }
+  const sharedWindow = options?.sharedWindow ?? false;
   const frameVersion = options?.frameVersion ?? options?.containerVersion ?? 2;
+  const containerVersion = options?.containerVersion ?? frameVersion;
+  if (sharedWindow) {
+    if (frameVersion !== 2 || containerVersion !== 2) {
+      throw new WireCodecError('FRAME_INVALID_FLAGS', '跨帧共享窗口模式仅支持 STBF v2 帧与 SVAR v2 容器');
+    }
+    if (options?.compress === false) {
+      throw new WireCodecError('FRAME_INVALID_FLAGS', '跨帧共享窗口模式必须启用压缩编码');
+    }
+  }
   const containerHeader = encodeContainerHeader({
-    containerVersion: options?.containerVersion ?? frameVersion,
-    flags: options?.flags,
+    containerVersion,
+    flags: (options?.flags ?? 0) | (sharedWindow ? CONTAINER_FLAG_SHARED_DICT_WINDOW : 0),
     venueEpoch: options?.venueEpoch,
     createdAtSec: options?.createdAtSec,
   });
   const chunks: Buffer[] = [containerHeader];
   let totalBytes = containerHeader.byteLength;
+  if (sharedWindow) {
+    const chainEncoder = new SharedWindowChainEncoder(budget);
+    for (const record of records) {
+      const encodedFrame = chainEncoder.encodeRecord(record);
+      totalBytes += encodedFrame.byteLength;
+      if (totalBytes > budget.maxArchiveBytes) {
+        throw new WireCodecError('ARCHIVE_SIZE_EXCEEDED', `归档大小 ${totalBytes} 超出预算上限`);
+      }
+      chunks.push(encodedFrame);
+    }
+    return Buffer.concat(chunks);
+  }
   for (const record of records) {
     const encodedFrame = encodeRecordFrame(record, { frameVersion, compress: options?.compress, budget });
     totalBytes += encodedFrame.byteLength;

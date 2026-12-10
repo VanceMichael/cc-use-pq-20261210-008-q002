@@ -1,4 +1,8 @@
-import { DecodeBudget, DEFAULT_DECODE_BUDGET, LZ_STREAM_MAGIC_BYTE, WireCodecError } from './constants';
+import {
+  DecodeBudget, DEFAULT_DECODE_BUDGET, LZ_SHARED_STREAM_MAGIC_BYTE, LZ_STREAM_MAGIC_BYTE,
+  SHARED_DICT_FLAG_CHAIN_START, SHARED_DICT_FLAG_EXPLICIT_RESET, SHARED_DICT_KNOWN_FLAGS_MASK,
+  WireCodecError,
+} from './constants';
 
 const TOKEN_LITERAL_RUN = 0;
 const TOKEN_RLE_BYTE = 1;
@@ -199,35 +203,28 @@ function countByteRepeatRun(input: Uint8Array, position: number): number {
   return run >= 4 ? run : 0;
 }
 
-export function compressLzRle(plain: Uint8Array, budget: DecodeBudget = DEFAULT_DECODE_BUDGET): Buffer {
-  if (plain.byteLength > budget.maxFrameUncompressedBytes) {
-    throw new WireCodecError('BUDGET_UNCOMPRESSED_SIZE_EXCEEDED', `待压缩载荷 ${plain.byteLength} 超出上限 ${budget.maxFrameUncompressedBytes}`);
-  }
-  const writer = new BitWriter();
-  writer.writeBits(LZ_STREAM_MAGIC_BYTE, 8);
-  writer.writeBoundedVarint(plain.byteLength, budget.maxVarintBits);
-
-  let cursor = 0;
-  let literalStart = 0;
+function emitLzTokens(writer: BitWriter, dict: Uint8Array, startPos: number, budget: DecodeBudget): void {
+  let cursor = startPos;
+  let literalStart = startPos;
   const flushLiterals = (endExclusive: number): void => {
     let offset = literalStart;
     while (offset < endExclusive) {
       const chunkLen = Math.min(256, endExclusive - offset);
       writer.writeBits(TOKEN_LITERAL_RUN, 2);
       writer.writeBoundedVarint(chunkLen, budget.maxVarintBits);
-      for (let i = 0; i < chunkLen; i += 1) writer.writeBits(plain[offset + i]!, 8);
+      for (let i = 0; i < chunkLen; i += 1) writer.writeBits(dict[offset + i]!, 8);
       offset += chunkLen;
     }
   };
 
-  while (cursor < plain.byteLength) {
-    const rleRun = countByteRepeatRun(plain, cursor);
-    const match = findBestWindowMatch(plain, cursor, budget.maxSlidingWindowBytes);
+  while (cursor < dict.byteLength) {
+    const rleRun = countByteRepeatRun(dict, cursor);
+    const match = findBestWindowMatch(dict, cursor, budget.maxSlidingWindowBytes);
     if (rleRun >= 4 && (!match || rleRun >= match.length)) {
       flushLiterals(cursor);
       writer.writeBits(TOKEN_RLE_BYTE, 2);
       writer.writeBoundedVarint(rleRun, budget.maxVarintBits);
-      writer.writeBits(plain[cursor]!, 8);
+      writer.writeBits(dict[cursor]!, 8);
       cursor += rleRun;
       literalStart = cursor;
     } else if (match && match.length >= 4) {
@@ -241,8 +238,17 @@ export function compressLzRle(plain: Uint8Array, budget: DecodeBudget = DEFAULT_
       cursor += 1;
     }
   }
+  flushLiterals(dict.byteLength);
+}
 
-  flushLiterals(plain.byteLength);
+export function compressLzRle(plain: Uint8Array, budget: DecodeBudget = DEFAULT_DECODE_BUDGET): Buffer {
+  if (plain.byteLength > budget.maxFrameUncompressedBytes) {
+    throw new WireCodecError('BUDGET_UNCOMPRESSED_SIZE_EXCEEDED', `待压缩载荷 ${plain.byteLength} 超出上限 ${budget.maxFrameUncompressedBytes}`);
+  }
+  const writer = new BitWriter();
+  writer.writeBits(LZ_STREAM_MAGIC_BYTE, 8);
+  writer.writeBoundedVarint(plain.byteLength, budget.maxVarintBits);
+  emitLzTokens(writer, plain, 0, budget);
   writer.writeBits(TOKEN_END_OF_STREAM, 2);
   return writer.finish();
 }
@@ -323,4 +329,207 @@ export function decompressLzRle(compressed: Uint8Array, budget: DecodeBudget = D
   }
   reader.verifyAllRemainingZeroPadding();
   return output;
+}
+
+export interface SharedDictStreamHeader {
+  readonly chainStart: boolean;
+  readonly explicitReset: boolean;
+  readonly dictGeneration: number;
+  readonly dictKey: number;
+  readonly dictAnchor: number;
+}
+
+export interface SharedDictEncodeResult {
+  readonly stream: Buffer;
+  readonly finalWindow: Buffer;
+  readonly peakWindowResidentBytes: number;
+}
+
+export interface SharedDictDecodeResult {
+  readonly header: SharedDictStreamHeader;
+  readonly output: Buffer;
+  readonly finalWindow: Buffer;
+  readonly peakWindowResidentBytes: number;
+}
+
+function sharedWindowCap(budget: DecodeBudget): number {
+  return Math.max(1, budget.maxSlidingWindowBytes);
+}
+
+export function trimSharedDictWindow(window: Uint8Array, budget: DecodeBudget): Buffer {
+  const cap = sharedWindowCap(budget);
+  if (window.byteLength <= cap) return Buffer.from(window);
+  return Buffer.from(window.subarray(window.byteLength - cap));
+}
+
+function readSharedDictHeaderAfterMagic(reader: BitReader, budget: DecodeBudget): SharedDictStreamHeader {
+  const flags = reader.readBits(8);
+  if ((flags & ~SHARED_DICT_KNOWN_FLAGS_MASK) !== 0) {
+    throw new WireCodecError('DICT_HEADER_MALFORMED', `共享字典流包含未知标志位 0x${flags.toString(16)}`, reader.currentByteApprox);
+  }
+  const dictGeneration = reader.readBoundedVarint(budget.maxVarintBits);
+  if (dictGeneration < 1) {
+    throw new WireCodecError('DICT_HEADER_MALFORMED', '共享字典代次必须为正整数', reader.currentByteApprox);
+  }
+  const dictKey = reader.readBits(32) >>> 0;
+  const dictAnchor = reader.readBits(32) >>> 0;
+  return {
+    chainStart: (flags & SHARED_DICT_FLAG_CHAIN_START) !== 0,
+    explicitReset: (flags & SHARED_DICT_FLAG_EXPLICIT_RESET) !== 0,
+    dictGeneration,
+    dictKey,
+    dictAnchor,
+  };
+}
+
+export function peekSharedDictStreamHeader(
+  source: Uint8Array,
+  baseByteOffset = 0,
+  budget: DecodeBudget = DEFAULT_DECODE_BUDGET,
+): SharedDictStreamHeader {
+  if (source.byteLength === 0) {
+    throw new WireCodecError('BITSTREAM_TRUNCATED', '共享字典压缩载荷为空，缺少比特流头部', baseByteOffset);
+  }
+  const reader = new BitReader(source, baseByteOffset);
+  const magic = reader.readBits(8);
+  if (magic !== LZ_SHARED_STREAM_MAGIC_BYTE) {
+    throw new WireCodecError('BITSTREAM_BAD_MAGIC', `共享字典流魔数 0x${magic.toString(16)} 非法`, baseByteOffset);
+  }
+  return readSharedDictHeaderAfterMagic(reader, budget);
+}
+
+export function compressLzRleShared(
+  plain: Uint8Array,
+  initialWindow: Uint8Array,
+  header: SharedDictStreamHeader,
+  budget: DecodeBudget = DEFAULT_DECODE_BUDGET,
+): SharedDictEncodeResult {
+  if (plain.byteLength > budget.maxFrameUncompressedBytes) {
+    throw new WireCodecError('BUDGET_UNCOMPRESSED_SIZE_EXCEEDED', `待压缩载荷 ${plain.byteLength} 超出上限 ${budget.maxFrameUncompressedBytes}`);
+  }
+  if (!Number.isInteger(header.dictGeneration) || header.dictGeneration < 1) {
+    throw new WireCodecError('DICT_HEADER_MALFORMED', '共享字典代次必须为正整数');
+  }
+  const windowPrefix = trimSharedDictWindow(initialWindow, budget);
+  const dict = Buffer.concat([windowPrefix, Buffer.from(plain)]);
+  const windowBase = windowPrefix.byteLength;
+
+  const writer = new BitWriter();
+  writer.writeBits(LZ_SHARED_STREAM_MAGIC_BYTE, 8);
+  let flags = 0;
+  if (header.chainStart) flags |= SHARED_DICT_FLAG_CHAIN_START;
+  if (header.explicitReset) flags |= SHARED_DICT_FLAG_EXPLICIT_RESET;
+  writer.writeBits(flags, 8);
+  writer.writeBoundedVarint(header.dictGeneration, budget.maxVarintBits);
+  writer.writeBits(header.dictKey >>> 0, 32);
+  writer.writeBits(header.dictAnchor >>> 0, 32);
+  writer.writeBoundedVarint(plain.byteLength, budget.maxVarintBits);
+  emitLzTokens(writer, dict, windowBase, budget);
+  writer.writeBits(TOKEN_END_OF_STREAM, 2);
+
+  const resident = Math.min(dict.byteLength, sharedWindowCap(budget));
+  const finalWindow = Buffer.from(dict.subarray(dict.byteLength - resident));
+  return { stream: writer.finish(), finalWindow, peakWindowResidentBytes: resident };
+}
+
+export function decompressLzRleShared(
+  compressed: Uint8Array,
+  initialWindow: Uint8Array,
+  budget: DecodeBudget = DEFAULT_DECODE_BUDGET,
+  baseByteOffset = 0,
+): SharedDictDecodeResult {
+  if (compressed.byteLength === 0) {
+    throw new WireCodecError('BITSTREAM_TRUNCATED', '共享字典压缩载荷为空，缺少比特流头部', baseByteOffset);
+  }
+  if (compressed.byteLength > budget.maxFrameCompressedBytes) {
+    throw new WireCodecError('BUDGET_COMPRESSED_SIZE_EXCEEDED', `压缩载荷 ${compressed.byteLength} 超出上限 ${budget.maxFrameCompressedBytes}`, baseByteOffset);
+  }
+  const reader = new BitReader(compressed, baseByteOffset);
+  const magic = reader.readBits(8);
+  if (magic !== LZ_SHARED_STREAM_MAGIC_BYTE) {
+    throw new WireCodecError('BITSTREAM_BAD_MAGIC', `共享字典流魔数 0x${magic.toString(16)} 非法`, baseByteOffset);
+  }
+  const header = readSharedDictHeaderAfterMagic(reader, budget);
+
+  const declaredOutputLen = reader.readBoundedVarint(budget.maxVarintBits);
+  enforceOutputBudget(declaredOutputLen, compressed.byteLength, budget, reader.currentByteApprox);
+
+  const cap = sharedWindowCap(budget);
+  const ring = Buffer.alloc(cap);
+  const windowPrefix = trimSharedDictWindow(initialWindow, budget);
+  ring.set(windowPrefix, 0);
+  let produced = windowPrefix.byteLength;
+  let peakWindowResidentBytes = produced;
+
+  const appendByte = (value: number): void => {
+    ring[produced % cap] = value;
+    produced += 1;
+    const resident = Math.min(produced, cap);
+    if (resident > peakWindowResidentBytes) peakWindowResidentBytes = resident;
+  };
+
+  const output = Buffer.alloc(declaredOutputLen);
+  let outPos = 0;
+  let sawEos = false;
+
+  while (!sawEos) {
+    const tokenOffset = reader.currentByteApprox;
+    const tokenKind = reader.readBits(2);
+    if (tokenKind === TOKEN_LITERAL_RUN) {
+      const litLen = reader.readBoundedVarint(budget.maxVarintBits);
+      if (litLen <= 0 || outPos + litLen > declaredOutputLen) {
+        enforceOutputBudget(outPos + Math.max(0, litLen), compressed.byteLength, budget, tokenOffset);
+        throw new WireCodecError('BITSTREAM_LENGTH_MISMATCH', '字面量块长度非法或越过声明长度', tokenOffset);
+      }
+      enforceOutputBudget(outPos + litLen, compressed.byteLength, budget, tokenOffset);
+      for (let i = 0; i < litLen; i += 1) {
+        const value = reader.readBits(8);
+        output[outPos++] = value;
+        appendByte(value);
+      }
+    } else if (tokenKind === TOKEN_RLE_BYTE) {
+      const repeatCount = reader.readBoundedVarint(budget.maxVarintBits);
+      enforceOutputBudget(outPos + Math.max(0, repeatCount), compressed.byteLength, budget, tokenOffset);
+      if (repeatCount <= 0 || outPos + repeatCount > declaredOutputLen) {
+        throw new WireCodecError('BITSTREAM_LENGTH_MISMATCH', '游程重复次数非法或越过声明长度', tokenOffset);
+      }
+      const value = reader.readBits(8);
+      output.fill(value, outPos, outPos + repeatCount);
+      for (let i = 0; i < repeatCount; i += 1) appendByte(value);
+      outPos += repeatCount;
+    } else if (tokenKind === TOKEN_WINDOW_MATCH) {
+      const distance = reader.readBoundedVarint(budget.maxVarintBits);
+      const matchLen = reader.readBoundedVarint(budget.maxVarintBits);
+      if (distance === 0) {
+        throw new WireCodecError('BITSTREAM_ZERO_OFFSET', '滑动窗口回引偏移为 0，拒绝零距离死循环指令', tokenOffset);
+      }
+      const reachable = Math.min(produced, cap);
+      if (distance > reachable) {
+        throw new WireCodecError('BITSTREAM_BACKREF_OOB', `跨帧回引偏移 ${distance} 越出可用共享窗口（可达 ${reachable}）`, tokenOffset);
+      }
+      enforceOutputBudget(outPos + Math.max(0, matchLen), compressed.byteLength, budget, tokenOffset);
+      if (matchLen <= 0 || outPos + matchLen > declaredOutputLen) {
+        throw new WireCodecError('BITSTREAM_LENGTH_MISMATCH', '滑动窗口回引输出长度非法', tokenOffset);
+      }
+      for (let i = 0; i < matchLen; i += 1) {
+        const value = ring[(produced - distance) % cap]!;
+        output[outPos++] = value;
+        appendByte(value);
+      }
+    } else {
+      sawEos = true;
+    }
+  }
+
+  if (outPos !== declaredOutputLen) {
+    throw new WireCodecError('BITSTREAM_LENGTH_MISMATCH', `实际产出 ${outPos} 字节与头部声明 ${declaredOutputLen} 不一致`, reader.currentByteApprox);
+  }
+  reader.verifyAllRemainingZeroPadding();
+
+  const resident = Math.min(produced, cap);
+  const finalWindow = Buffer.alloc(resident);
+  for (let i = 0; i < resident; i += 1) {
+    finalWindow[i] = ring[(produced - resident + i) % cap]!;
+  }
+  return { header, output, finalWindow, peakWindowResidentBytes };
 }

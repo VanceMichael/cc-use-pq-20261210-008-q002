@@ -1,11 +1,12 @@
 import { BitWriter } from '../protocol/bitstream';
-import { crc16Ccitt, crc32c } from '../protocol/checksum';
+import { canonicalLogicalDigest, crc16Ccitt, crc32c } from '../protocol/checksum';
 import {
-  DecodeBudget, FRAME_FLAG_COMPRESSED, LZ_STREAM_MAGIC_BYTE, OPERATION_TO_CODE,
-  resolveDecodeBudget, STBF_HEADER_BYTES, STBF_MAGIC_BYTES, StubRecord, SVAR_HEADER_BYTES,
+  DecodeBudget, FRAME_FLAG_COMPRESSED, FRAME_FLAG_SHARED_DICT, FRAME_OP_MASK, LZ_SHARED_STREAM_MAGIC_BYTE,
+  LZ_STREAM_MAGIC_BYTE, OPERATION_TO_CODE, resolveDecodeBudget, SHARED_DICT_FLAG_CHAIN_START,
+  STBF_HEADER_BYTES, STBF_MAGIC_BYTES, StubOperation, StubRecord, SVAR_HEADER_BYTES,
 } from '../protocol/constants';
 import { EvidenceLedger } from '../reconcile/evidenceLedger';
-import { encodeContainerHeader, encodeRecordFrame } from '../wire/frameCodec';
+import { encodeArchive, encodeContainerHeader, encodeRecordFrame } from '../wire/frameCodec';
 import { scanArchiveStream } from '../wire/resyncScanner';
 import { upgradeArchiveToV2 } from '../wire/upgrader';
 
@@ -289,5 +290,272 @@ export function runAdversarialCampaign(config: FuzzCampaignConfig): FuzzCampaign
     totalResyncRecoveries, totalDecoysRejected, sentinelChecksAttempted,
     sentinelChecksPassed, maxObservedFrameBytes,
     allInvariantsHeld: violations.length === 0, violations,
+  };
+}
+
+export type SharedDictVectorKind =
+  | 'MID_CHAIN_FRAME_DROP' | 'FORGED_ANCHOR_DECOY' | 'SEAL_GENERATION_RESET'
+  | 'CROSS_FRAME_BACKREF_OOB' | 'BOOTH_INTERLEAVE_INJECTION';
+
+const ALL_SHARED_DICT_VECTOR_KINDS: readonly SharedDictVectorKind[] = [
+  'MID_CHAIN_FRAME_DROP', 'FORGED_ANCHOR_DECOY', 'SEAL_GENERATION_RESET',
+  'CROSS_FRAME_BACKREF_OOB', 'BOOTH_INTERLEAVE_INJECTION',
+];
+
+export interface SharedDictFuzzConfig {
+  readonly seed: number;
+  readonly iterations: number;
+  readonly budget?: Partial<DecodeBudget>;
+}
+
+export interface SharedDictInvariantViolation {
+  readonly iteration: number;
+  readonly vectorKind: SharedDictVectorKind;
+  readonly reason: string;
+}
+
+export interface SharedDictFuzzReport {
+  readonly seed: number;
+  readonly iterations: number;
+  readonly vectorCounts: Readonly<Record<SharedDictVectorKind, number>>;
+  readonly totalQuarantinedFrames: number;
+  readonly postResetRecoveryChecks: number;
+  readonly postResetRecoveryPassed: number;
+  readonly decodedFramesVerified: number;
+  readonly upgradeSelfChecks: number;
+  readonly allInvariantsHeld: boolean;
+  readonly violations: readonly SharedDictInvariantViolation[];
+}
+
+export function repairFrameCrcs(frame: Buffer): void {
+  const body = frame.subarray(STBF_HEADER_BYTES);
+  frame.writeUInt32BE(crc32c(body) >>> 0, 18);
+  frame.writeUInt16BE(crc16Ccitt(frame, 0, 22), 22);
+}
+
+export function buildCraftedSharedDictFrame(
+  bodyBytes: Uint8Array,
+  options: { readonly recordSeq: number; readonly operation?: StubOperation; readonly declaredUncompressedLength: number },
+): Buffer {
+  const opAndFlags = (OPERATION_TO_CODE[options.operation ?? 'ISSUE_STUB'] & FRAME_OP_MASK)
+    | FRAME_FLAG_COMPRESSED | FRAME_FLAG_SHARED_DICT;
+  const header = Buffer.alloc(STBF_HEADER_BYTES);
+  STBF_MAGIC_BYTES.copy(header, 0);
+  header.writeUInt8(2, 4);
+  header.writeUInt8(opAndFlags, 5);
+  header.writeUInt32BE(options.recordSeq >>> 0, 6);
+  header.writeUInt32BE(bodyBytes.byteLength >>> 0, 10);
+  header.writeUInt32BE(options.declaredUncompressedLength >>> 0, 14);
+  header.writeUInt32BE(crc32c(bodyBytes) >>> 0, 18);
+  header.writeUInt16BE(crc16Ccitt(header, 0, 22), 22);
+  return Buffer.concat([header, Buffer.from(bodyBytes)]);
+}
+
+function craftCrossFrameOobBody(boothId: string): Buffer {
+  const dictKey = crc32c(Buffer.from(boothId, 'utf8')) >>> 0;
+  const writer = new BitWriter();
+  writer.writeBits(LZ_SHARED_STREAM_MAGIC_BYTE, 8);
+  writer.writeBits(SHARED_DICT_FLAG_CHAIN_START, 8);
+  writer.writeBoundedVarint(1);
+  writer.writeBits(dictKey, 32);
+  writer.writeBits(0, 32);
+  writer.writeBoundedVarint(16);
+  writer.writeBits(0, 2);
+  writer.writeBoundedVarint(2);
+  writer.writeBits(0x41, 8);
+  writer.writeBits(0x42, 8);
+  writer.writeBits(2, 2);
+  writer.writeBoundedVarint(64);
+  writer.writeBoundedVarint(8);
+  writer.writeBits(3, 2);
+  return writer.finish();
+}
+
+function buildNightMarketCorpus(prng: DeterministicPrng, iter: number): {
+  readonly records: StubRecord[];
+  readonly sealSeq: number;
+  readonly sentinelSerial: string;
+} {
+  const booth = `BOOTH-NM-${prng.nextInt(4)}`;
+  const preSeal = 4 + prng.nextInt(4);
+  const postSeal = 3 + prng.nextInt(3);
+  const records: StubRecord[] = [];
+  const baseTs = 1_765_400_000 + iter * 1000;
+  let seq = 1;
+  for (let i = 0; i < preSeal; i += 1) {
+    const serial = `STUB-NM-${iter % 7}-${1000 + i}`;
+    if (i % 2 === 0) {
+      records.push({
+        boothId: booth, recordSeq: seq++, operation: 'ISSUE_STUB', stubSerial: serial,
+        eventTimestampSec: baseTs + i * 60, seatZone: 'SQUARE-NIGHT-A', noteText: '夜市观赛专场商圈联动券登记',
+      });
+    } else {
+      records.push({
+        boothId: booth, recordSeq: seq++, operation: 'REDEEM_PERK', stubSerial: serial,
+        eventTimestampSec: baseTs + i * 60, perkCode: `PERK-TEA-${1500 + (i % 3) * 500}`,
+        discountCents: 1500 + (i % 3) * 500,
+      });
+    }
+  }
+  const sealSeq = seq;
+  records.push({
+    boothId: booth, recordSeq: seq++, operation: 'CHECKPOINT_SEAL', stubSerial: `SEAL-NM-${iter}`,
+    eventTimestampSec: baseTs + 900, sealedCount: preSeal,
+  });
+  let sentinelSerial = '';
+  for (let i = 0; i < postSeal; i += 1) {
+    const serial = `STUB-NM2-${iter}-${2000 + i}`;
+    if (i === postSeal - 1) sentinelSerial = serial;
+    if (i % 2 === 0) {
+      records.push({
+        boothId: booth, recordSeq: seq++, operation: 'ISSUE_STUB', stubSerial: serial,
+        eventTimestampSec: baseTs + 1000 + i * 60, seatZone: 'SQUARE-NIGHT-A', noteText: '夜市观赛专场商圈联动券登记',
+      });
+    } else {
+      records.push({
+        boothId: booth, recordSeq: seq++, operation: 'REDEEM_PERK', stubSerial: serial,
+        eventTimestampSec: baseTs + 1000 + i * 60, perkCode: `PERK-TEA-${1500 + (i % 3) * 500}`,
+        discountCents: 1500 + (i % 3) * 500,
+      });
+    }
+  }
+  return { records, sealSeq, sentinelSerial };
+}
+
+export function runSharedDictAdversarialCampaign(config: SharedDictFuzzConfig): SharedDictFuzzReport {
+  const budget = resolveDecodeBudget(config.budget);
+  const prng = new DeterministicPrng(config.seed);
+  const vectorCounts: Record<SharedDictVectorKind, number> = {
+    MID_CHAIN_FRAME_DROP: 0, FORGED_ANCHOR_DECOY: 0, SEAL_GENERATION_RESET: 0,
+    CROSS_FRAME_BACKREF_OOB: 0, BOOTH_INTERLEAVE_INJECTION: 0,
+  };
+  const violations: SharedDictInvariantViolation[] = [];
+  let totalQuarantinedFrames = 0;
+  let postResetRecoveryChecks = 0;
+  let postResetRecoveryPassed = 0;
+  let decodedFramesVerified = 0;
+  let upgradeSelfChecks = 0;
+
+  for (let iter = 0; iter < config.iterations; iter += 1) {
+    const vectorKind = ALL_SHARED_DICT_VECTOR_KINDS[iter % ALL_SHARED_DICT_VECTOR_KINDS.length]!;
+    vectorCounts[vectorKind] += 1;
+    const { records, sealSeq, sentinelSerial } = buildNightMarketCorpus(prng, iter);
+
+    let archive: Buffer;
+    try {
+      archive = encodeArchive(records, { sharedWindow: true, budget });
+    } catch (err) {
+      violations.push({ iteration: iter, vectorKind, reason: `共享窗口归档编码失败: ${err instanceof Error ? err.message : String(err)}` });
+      continue;
+    }
+    const cleanScan = scanArchiveStream(archive, { budget });
+    if (!cleanScan.isClean || cleanScan.frames.length !== records.length) {
+      violations.push({ iteration: iter, vectorKind, reason: '干净共享窗口归档未能完整无损解码' });
+      continue;
+    }
+    const corpusBySeq = new Map(records.map((rec) => [rec.recordSeq, rec]));
+    const spans = cleanScan.frames.map((frame) => ({ start: frame.startOffset, end: frame.endOffset }));
+    const sealIndex = records.findIndex((rec) => rec.operation === 'CHECKPOINT_SEAL');
+    const preSealLastIndex = sealIndex - 1;
+
+    let mutated: Buffer;
+    if (vectorKind === 'MID_CHAIN_FRAME_DROP' || vectorKind === 'SEAL_GENERATION_RESET') {
+      const dropIndex = 1 + prng.nextInt(Math.max(1, preSealLastIndex - 1));
+      mutated = Buffer.from(archive);
+      const span = spans[dropIndex]!;
+      const bodyLen = Math.max(1, span.end - span.start - STBF_HEADER_BYTES);
+      const flipAt = span.start + STBF_HEADER_BYTES + prng.nextInt(bodyLen);
+      mutated[flipAt] = (mutated[flipAt]! ^ 0x5a) & 0xff;
+    } else if (vectorKind === 'FORGED_ANCHOR_DECOY') {
+      const decoyIndex = 1 + prng.nextInt(Math.max(1, preSealLastIndex - 1));
+      const span = spans[decoyIndex]!;
+      const decoyFrame = Buffer.from(archive.subarray(span.start, span.end));
+      decoyFrame[STBF_HEADER_BYTES + 7] = (decoyFrame[STBF_HEADER_BYTES + 7]! ^ 0xa5) & 0xff;
+      repairFrameCrcs(decoyFrame);
+      mutated = Buffer.concat([archive.subarray(0, span.start), decoyFrame, archive.subarray(span.end)]);
+    } else if (vectorKind === 'CROSS_FRAME_BACKREF_OOB') {
+      const insertAfter = prng.nextInt(preSealLastIndex);
+      const oobBody = craftCrossFrameOobBody(records[0]!.boothId);
+      const oobFrame = buildCraftedSharedDictFrame(oobBody, {
+        recordSeq: records[insertAfter]!.recordSeq + 1,
+        declaredUncompressedLength: 16,
+      });
+      const span = spans[insertAfter]!;
+      mutated = Buffer.concat([archive.subarray(0, span.end), oobFrame, archive.subarray(span.end)]);
+    } else {
+      const insertAfter = prng.nextInt(preSealLastIndex);
+      const foreign: StubRecord = {
+        boothId: `BOOTH-INTRUDER-${prng.nextInt(9)}`, recordSeq: records[insertAfter]!.recordSeq + 1,
+        operation: 'ISSUE_STUB', stubSerial: `STUB-FORGED-${iter}`, eventTimestampSec: 1_765_410_000 + iter,
+        seatZone: 'SQUARE-NIGHT-A',
+      };
+      const foreignFrame = encodeRecordFrame(foreign, {
+        frameVersion: 2, budget,
+        sharedDict: { generation: 1, chainStart: false, explicitReset: false, window: Buffer.alloc(0) },
+      });
+      const span = spans[insertAfter]!;
+      mutated = Buffer.concat([archive.subarray(0, span.end), foreignFrame, archive.subarray(span.end)]);
+    }
+
+    try {
+      const scan = scanArchiveStream(mutated, { resyncOnCorruption: true, budget });
+      totalQuarantinedFrames += scan.quarantinedFrames.length;
+
+      for (const frame of scan.frames) {
+        const expected = corpusBySeq.get(frame.record.recordSeq);
+        if (!expected || canonicalLogicalDigest(frame.record) !== canonicalLogicalDigest(expected)) {
+          violations.push({ iteration: iter, vectorKind, reason: `静默错译：seq=${frame.record.recordSeq} 还原内容与原始语料不一致` });
+        } else {
+          decodedFramesVerified += 1;
+        }
+      }
+
+      postResetRecoveryChecks += 1;
+      const sealRecovered = scan.frames.some((frame) => frame.record.recordSeq === sealSeq);
+      const sentinelRecovered = scan.frames.some((frame) => frame.record.stubSerial === sentinelSerial);
+      if (sealRecovered && sentinelRecovered) {
+        postResetRecoveryPassed += 1;
+      } else {
+        violations.push({ iteration: iter, vectorKind, reason: `封口代次重置后未恢复：seal=${sealRecovered} sentinel=${sentinelRecovered}` });
+      }
+
+      if (vectorKind === 'MID_CHAIN_FRAME_DROP' && scan.quarantinedFrames.length < 1) {
+        violations.push({ iteration: iter, vectorKind, reason: '中段坏帧跳过后未隔离任何后继依赖帧' });
+      }
+      if (vectorKind === 'FORGED_ANCHOR_DECOY' && scan.quarantinedFrames.length < 1) {
+        violations.push({ iteration: iter, vectorKind, reason: '伪造前驱字典锚点帧未被隔离' });
+      }
+      if (vectorKind === 'BOOTH_INTERLEAVE_INJECTION' && scan.quarantinedFrames.length < 1) {
+        violations.push({ iteration: iter, vectorKind, reason: '混插异服务台共享帧未被隔离' });
+      }
+      if (vectorKind === 'CROSS_FRAME_BACKREF_OOB' && !scan.corruptSpans.some((span) => span.primaryErrorCode === 'BITSTREAM_BACKREF_OOB')) {
+        violations.push({ iteration: iter, vectorKind, reason: '跨帧窗口越界回引未被拦截' });
+      }
+
+      const upgraded = upgradeArchiveToV2(mutated, { allowBypassCorruptSpans: true, budget });
+      upgradeSelfChecks += 1;
+      if (!upgraded.manifest.logicalEquivalenceVerified || !upgraded.verifiedOutputScan.isClean) {
+        violations.push({ iteration: iter, vectorKind, reason: '含共享字典帧归档升级后未通过自包含干净重扫' });
+      }
+      const snapshot = new EvidenceLedger().ingestScanResult(scan, `shared-dict-fuzz-${iter}`);
+      if (snapshot.summary.pendingPredecessorQuarantines !== scan.quarantinedFrames.length) {
+        violations.push({ iteration: iter, vectorKind, reason: '台账待补前驱证据数量与隔离帧不一致' });
+      }
+    } catch (err) {
+      violations.push({ iteration: iter, vectorKind, reason: `未捕获异常: ${err instanceof Error ? err.message : String(err)}` });
+    }
+  }
+
+  return {
+    seed: config.seed >>> 0,
+    iterations: config.iterations,
+    vectorCounts,
+    totalQuarantinedFrames,
+    postResetRecoveryChecks,
+    postResetRecoveryPassed,
+    decodedFramesVerified,
+    upgradeSelfChecks,
+    allInvariantsHeld: violations.length === 0,
+    violations,
   };
 }

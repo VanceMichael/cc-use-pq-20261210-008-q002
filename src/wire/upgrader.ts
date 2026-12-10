@@ -4,7 +4,7 @@ import {
   TLV_TAG_SOURCE_OFFSET, TLV_TAG_UPGRADED_FROM_V1, WireCodecError, WireFrameEnvelope,
 } from '../protocol/constants';
 import { encodeArchive } from './frameCodec';
-import { ArchiveScanResult, scanArchiveStream } from './resyncScanner';
+import { ArchiveScanResult, DictQuarantineDiagnostic, scanArchiveStream } from './resyncScanner';
 
 export interface BypassedSpanEntry {
   readonly startOffset: number;
@@ -22,16 +22,20 @@ export interface BypassCorruptionManifest {
   readonly targetContainerVersion: 2;
   readonly v1FramesUpgraded: number;
   readonly v2FramesRetained: number;
+  readonly sharedDictFramesRecovered: number;
+  readonly dictQuarantinedFrames: number;
   readonly totalOutputFrames: number;
   readonly totalBypassedBytes: number;
   readonly logicalEquivalenceVerified: boolean;
   readonly bypassedSpans: readonly BypassedSpanEntry[];
+  readonly dictQuarantineSpans: readonly DictQuarantineDiagnostic[];
 }
 
 export interface UpgradeArchiveOptions {
   readonly allowBypassCorruptSpans?: boolean;
   readonly attachProvenanceTlv?: boolean;
   readonly compress?: boolean;
+  readonly sharedWindow?: boolean;
   readonly venueEpochOverride?: number;
   readonly createdAtSecOverride?: number;
   readonly budget?: Partial<DecodeBudget>;
@@ -104,10 +108,12 @@ export function upgradeArchiveToV2(input: Uint8Array, options?: UpgradeArchiveOp
 
   let v1FramesUpgraded = 0;
   let v2FramesRetained = 0;
+  let sharedDictFramesRecovered = 0;
   const upgradedRecords: StubRecord[] = [];
   for (const frame of sourceScan.frames) {
     if (frame.frameVersion === 1) v1FramesUpgraded += 1;
     else v2FramesRetained += 1;
+    if (frame.sharedDict) sharedDictFramesRecovered += 1;
     upgradedRecords.push(toUpgradedV2Record(frame, attachProvenanceTlv, budget));
   }
 
@@ -115,6 +121,7 @@ export function upgradeArchiveToV2(input: Uint8Array, options?: UpgradeArchiveOp
     containerVersion: 2,
     frameVersion: 2,
     compress,
+    sharedWindow: options?.sharedWindow ?? false,
     venueEpoch: options?.venueEpochOverride ?? sourceScan.containerHeader?.venueEpoch ?? 1,
     createdAtSec: options?.createdAtSecOverride ?? sourceScan.containerHeader?.createdAtSec ?? 1_765_360_000,
     budget,
@@ -152,10 +159,13 @@ export function upgradeArchiveToV2(input: Uint8Array, options?: UpgradeArchiveOp
       targetContainerVersion: 2,
       v1FramesUpgraded,
       v2FramesRetained,
+      sharedDictFramesRecovered,
+      dictQuarantinedFrames: sourceScan.quarantinedFrames.length,
       totalOutputFrames: verifiedOutputScan.frames.length,
       totalBypassedBytes: bypassedSpans.reduce((acc, item) => acc + item.skippedBytes, 0),
       logicalEquivalenceVerified: true,
       bypassedSpans,
+      dictQuarantineSpans: sourceScan.quarantinedFrames,
     },
   };
 }

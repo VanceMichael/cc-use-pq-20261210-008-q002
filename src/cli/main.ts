@@ -130,7 +130,9 @@ function runInspect(args: readonly string[]): number {
   process.stdout.write(`${JSON.stringify({
     archiveSha256: scan.archiveSha256, totalBytes: scan.totalBytes, isClean: scan.isClean,
     frameCount: scan.frames.length, resyncCount: scan.resyncCount,
-    corruptSpans: scan.corruptSpans, reconciliation: ledger.summary,
+    corruptSpans: scan.corruptSpans, dictQuarantinedFrames: scan.quarantinedFrames,
+    maxDictWindowResidentBytes: scan.maxDictWindowResidentBytes,
+    reconciliation: ledger.summary,
   }, null, 2)}\n`);
   return 0;
 }

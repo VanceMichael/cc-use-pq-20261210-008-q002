@@ -1,5 +1,5 @@
-import { SupportedWireVersion, WireFrameEnvelope } from '../protocol/constants';
-import { ArchiveScanResult } from '../wire/resyncScanner';
+import { StubOperation, SupportedWireVersion, WireFrameEnvelope } from '../protocol/constants';
+import { ArchiveScanResult, DictQuarantineDiagnostic } from '../wire/resyncScanner';
 
 export type EvidenceClassification =
   | 'PRIMARY_ACCEPTED' | 'EXACT_WIRE_DUP' | 'CROSS_VERSION_EQUIV_DUP'
@@ -19,6 +19,20 @@ export interface FrameEvidenceEntry {
   readonly rawSha256: string;
   readonly logicalDigest: string;
   readonly classification: EvidenceClassification;
+}
+
+export interface PendingPredecessorEvidenceEntry {
+  readonly sourceLabel: string;
+  readonly frameIndex: number;
+  readonly recordSeq: number;
+  readonly operation: StubOperation;
+  readonly frameVersion: SupportedWireVersion;
+  readonly startOffset: number;
+  readonly endOffset: number;
+  readonly dictKey: number | null;
+  readonly dictGeneration: number | null;
+  readonly rawSha256: string;
+  readonly reason: string;
 }
 
 export interface StubLedgerEntry {
@@ -52,6 +66,7 @@ export interface ReconciliationSummary {
   readonly crossVersionEquivDuplicates: number;
   readonly conflictingPayloadDuplicates: number;
   readonly unissuedStubAnomalies: number;
+  readonly pendingPredecessorQuarantines: number;
   readonly activeIssuedStubs: number;
   readonly confirmedRedeemedStubs: number;
   readonly frozenConflictStubs: number;
@@ -64,6 +79,7 @@ export interface LedgerSnapshot {
   readonly summary: ReconciliationSummary;
   readonly stubs: readonly StubLedgerEntry[];
   readonly checkpoints: readonly CheckpointSealEntry[];
+  readonly pendingPredecessorEvidence: readonly PendingPredecessorEvidenceEntry[];
 }
 
 interface MutableStubState {
@@ -105,6 +121,7 @@ export class EvidenceLedger {
   private readonly sequenceTable = new Map<string, SequenceHistoryState>();
   private readonly stubTable = new Map<string, MutableStubState>();
   private readonly checkpointTable = new Map<string, MutableCheckpointState>();
+  private readonly pendingPredecessorEvidence: PendingPredecessorEvidenceEntry[] = [];
 
   private totalIngestedFrames = 0;
   private primaryAcceptedFrames = 0;
@@ -262,8 +279,25 @@ export class EvidenceLedger {
     return 'PRIMARY_ACCEPTED';
   }
 
+  public ingestQuarantinedFrame(diagnostic: DictQuarantineDiagnostic, sourceLabel = 'default-spool'): void {
+    this.pendingPredecessorEvidence.push({
+      sourceLabel,
+      frameIndex: diagnostic.frameIndex,
+      recordSeq: diagnostic.recordSeq,
+      operation: diagnostic.operation,
+      frameVersion: diagnostic.frameVersion,
+      startOffset: diagnostic.startOffset,
+      endOffset: diagnostic.endOffset,
+      dictKey: diagnostic.dictKey,
+      dictGeneration: diagnostic.dictGeneration,
+      rawSha256: diagnostic.rawSha256,
+      reason: diagnostic.cause,
+    });
+  }
+
   public ingestScanResult(scan: ArchiveScanResult, sourceLabel = 'default-spool'): LedgerSnapshot {
     for (const frame of scan.frames) this.ingestEnvelope(frame, sourceLabel);
+    for (const quarantined of scan.quarantinedFrames) this.ingestQuarantinedFrame(quarantined, sourceLabel);
     return this.snapshot();
   }
 
@@ -307,11 +341,13 @@ export class EvidenceLedger {
         totalIngestedFrames: this.totalIngestedFrames, primaryAcceptedFrames: this.primaryAcceptedFrames,
         exactWireDuplicates: this.exactWireDuplicates, crossVersionEquivDuplicates: this.crossVersionEquivDuplicates,
         conflictingPayloadDuplicates: this.conflictingPayloadDuplicates, unissuedStubAnomalies: this.unissuedStubAnomalies,
+        pendingPredecessorQuarantines: this.pendingPredecessorEvidence.length,
         activeIssuedStubs, confirmedRedeemedStubs, frozenConflictStubs,
         confirmedDiscountCents, frozenConflictCents, checkpointSealCount: checkpoints.length,
       },
       stubs,
       checkpoints,
+      pendingPredecessorEvidence: [...this.pendingPredecessorEvidence],
     };
   }
 }

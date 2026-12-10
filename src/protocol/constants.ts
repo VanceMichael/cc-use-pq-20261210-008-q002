@@ -9,12 +9,21 @@ export const STBF_MAGIC_U32 = 0x53544246;
 export const STBF_HEADER_BYTES = 24;
 
 export const LZ_STREAM_MAGIC_BYTE = 0xa5;
+export const LZ_SHARED_STREAM_MAGIC_BYTE = 0xa6;
 export type SupportedWireVersion = 1 | 2;
 
 export const FRAME_OP_MASK = 0x0f;
 export const FRAME_FLAG_COMPRESSED = 0x10;
 export const FRAME_FLAG_HAS_EXT = 0x20;
-export const FRAME_KNOWN_BITS_MASK = 0x3f;
+export const FRAME_FLAG_SHARED_DICT = 0x40;
+export const FRAME_KNOWN_BITS_MASK = 0x7f;
+
+export const CONTAINER_FLAG_SHARED_DICT_WINDOW = 0x10;
+export const CONTAINER_KNOWN_FLAGS_MASK = 0x1f;
+
+export const SHARED_DICT_FLAG_CHAIN_START = 0x01;
+export const SHARED_DICT_FLAG_EXPLICIT_RESET = 0x02;
+export const SHARED_DICT_KNOWN_FLAGS_MASK = 0x03;
 
 export const V1_BITMAP_SEAT_ZONE = 0x01;
 export const V1_BITMAP_PERK_CODE = 0x02;
@@ -59,6 +68,7 @@ export type DecodeErrorCode =
   | 'BITSTREAM_BAD_MAGIC' | 'BITSTREAM_TRUNCATED' | 'BITSTREAM_VARINT_OVERFLOW'
   | 'BITSTREAM_VARINT_OVERLONG' | 'BITSTREAM_ZERO_OFFSET' | 'BITSTREAM_BACKREF_OOB'
   | 'BITSTREAM_PADDING_NONZERO' | 'BITSTREAM_LENGTH_MISMATCH'
+  | 'DICT_HEADER_MALFORMED' | 'DICT_PREDECESSOR_POLLUTED'
   | 'PAYLOAD_MALFORMED_FIELD' | 'PAYLOAD_INVALID_UTF8' | 'PAYLOAD_TLV_TRUNCATED'
   | 'PAYLOAD_TLV_DUPLICATE_TAG' | 'PAYLOAD_TLV_COUNT_EXCEEDED' | 'PAYLOAD_DOMAIN_CONSTRAINT';
 
@@ -143,6 +153,7 @@ export interface WireFrameHeader {
   readonly operation: StubOperation;
   readonly compressed: boolean;
   readonly hasExtensions: boolean;
+  readonly sharedDict: boolean;
   readonly recordSeq: number;
   readonly compressedLength: number;
   readonly uncompressedLength: number;
@@ -156,6 +167,8 @@ export interface WireFrameEnvelope {
   readonly endOffset: number;
   readonly frameVersion: SupportedWireVersion;
   readonly wasCompressed: boolean;
+  readonly sharedDict: boolean;
+  readonly dictGeneration: number | null;
   readonly headerCrc16: number;
   readonly payloadCrc32c: number;
   readonly rawSha256: string;
